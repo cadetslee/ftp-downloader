@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """FTP 下載器 — 書籤、檔案瀏覽、傳輸視窗，支援拖曳到 Finder／桌面直接下載。"""
+import base64
 import json
 import os
 import posixpath
@@ -70,13 +71,56 @@ def keychain_get(bm):
 
 
 def keychain_set(bm, password):
+    """存到 macOS 鑰匙圈，成功回傳 True。"""
     if not IS_MAC or not bm.get("user") or not password:
+        return False
+    try:
+        r = subprocess.run(["security", "add-generic-password", "-U", "-s", _kc_service(bm),
+                            "-a", bm["user"], "-w", password], capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def keychain_delete(bm):
+    if not IS_MAC or not bm.get("user"):
         return
     try:
-        subprocess.run(["security", "add-generic-password", "-U", "-s", _kc_service(bm),
-                        "-a", bm["user"], "-w", password], capture_output=True, timeout=10)
+        subprocess.run(["security", "delete-generic-password", "-s", _kc_service(bm),
+                        "-a", bm["user"]], capture_output=True, timeout=10)
     except Exception:
         pass
+
+
+def get_password(bm):
+    """先找鑰匙圈；鑰匙圈不能用時，改用設定檔裡的備用儲存。"""
+    pw = keychain_get(bm)
+    if not pw and bm.get("pw_fallback"):
+        try:
+            pw = base64.b64decode(bm["pw_fallback"]).decode("utf-8")
+        except Exception:
+            pw = ""
+    return pw
+
+
+def set_password(bm, password):
+    """儲存密碼到 bm（會修改 bm）。回傳存放位置的說明。"""
+    bm.pop("pw_fallback", None)
+    if not bm.get("user") or not password:
+        bm["has_pw"] = False
+        return ""
+    if keychain_set(bm, password):
+        bm["has_pw"] = True
+        return "鑰匙圈"
+    bm["pw_fallback"] = base64.b64encode(password.encode("utf-8")).decode("ascii")
+    bm["has_pw"] = True
+    return "設定檔"
+
+
+def forget_password(bm):
+    keychain_delete(bm)
+    bm.pop("pw_fallback", None)
+    bm["has_pw"] = False
 
 
 # ---------------------------------------------------------------- 傳輸
@@ -311,10 +355,14 @@ class ConnectDialog(QDialog):
         f.addRow("使用者名稱", self.user)
         f.addRow("密碼", self.pw)
         f.addRow("", self.anon)
-        self.save_pw = QCheckBox("將密碼存到「鑰匙圈」")
-        self.save_pw.setChecked(bm.get("save_pw", True))
-        self.save_pw.setVisible(IS_MAC)
-        f.addRow("", self.save_pw)
+        self.remember = QCheckBox("記住帳號和密碼")
+        self.remember.setChecked(bm.get("remember", True))
+        f.addRow("", self.remember)
+        hint = QLabel("勾選後會存成書籤，下次在書籤上雙擊就能直接連線。"
+                      + ("密碼存在 Mac 的「鑰匙圈」。" if IS_MAC else ""))
+        hint.setStyleSheet("color: gray; font-size: 11px;")
+        hint.setWordWrap(True)
+        f.addRow("", hint)
         self.passive = QCheckBox("被動模式（建議）")
         self.passive.setChecked(bm.get("passive", True))
         f.addRow("連線模式", self.passive)
@@ -327,9 +375,6 @@ class ConnectDialog(QDialog):
         self.path.setPlaceholderText("（選填，例如 /pub）")
         f.addRow("起始路徑", self.path)
         f.addRow("名稱", self.nick)
-        self.add_bm = QCheckBox("加入書籤")
-        self.add_bm.setChecked(not bm)
-        f.addRow("", self.add_bm)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("連線")
         bb.button(QDialogButtonBox.Cancel).setText("取消")
@@ -342,6 +387,7 @@ class ConnectDialog(QDialog):
     def _anon(self, on):
         self.user.setEnabled(not on)
         self.pw.setEnabled(not on)
+        self.remember.setText("記住這個伺服器" if on else "記住帳號和密碼")
         if on:
             self.user.setText("")
             self.pw.setText("")
@@ -368,7 +414,7 @@ class ConnectDialog(QDialog):
             "passive": self.passive.isChecked(),
             "encoding": self.enc.currentText() or "utf-8",
             "path": self.path.text().strip(),
-            "save_pw": self.save_pw.isChecked(),
+            "remember": self.remember.isChecked(),
         }
 
 
@@ -561,6 +607,8 @@ class MainWindow(QMainWindow):
             title = bm.get("nickname") or bm["host"]
             proto = "FTP-SSL" if bm.get("tls") else "FTP"
             sub = f"{proto}://{bm.get('user') or '匿名'}@{bm['host']}:{bm.get('port', 21)}{bm.get('path', '')}"
+            if bm.get("user"):
+                sub += "　🔑 已儲存密碼" if bm.get("has_pw") else "　（未儲存密碼）"
             it = QListWidgetItem(icon, f"{title}\n{sub}")
             it.setData(Qt.UserRole, bm["id"])
             it.setSizeHint(QSize(0, 52))
@@ -586,64 +634,112 @@ class MainWindow(QMainWindow):
         it = self.bm_list.itemAt(pos)
         if not it or not it.data(Qt.UserRole):
             return
+        bm = self._find_bm(it.data(Qt.UserRole))
         m = QMenu(self)
-        m.addAction("連線", lambda: self.connect_bookmark(it.data(Qt.UserRole)))
+        m.addAction("連線", lambda: self.connect_bookmark(bm["id"]))
         m.addAction("編輯書籤…", self.edit_bookmark)
+        if bm.get("has_pw"):
+            m.addAction("忘記密碼", lambda: self._forget(bm))
         m.addAction("刪除書籤", self.delete_bookmark)
         m.exec(self.bm_list.viewport().mapToGlobal(pos))
 
+    def _forget(self, bm):
+        forget_password(bm)
+        save_config(self.cfg)
+        self._show_bookmarks()
+
+    def _same_server(self, a, b):
+        return (a["host"].lower(), int(a.get("port", 21)), a.get("user", "")) == \
+               (b["host"].lower(), int(b.get("port", 21)), b.get("user", ""))
+
+    def remember_login(self, bm, password):
+        """登入成功後呼叫：新增或更新書籤並儲存密碼。"""
+        existing = self._find_bm(bm.get("id")) or next(
+            (b for b in self.cfg["bookmarks"] if self._same_server(b, bm)), None)
+        if existing is None:
+            existing = dict(bm)
+            self.cfg["bookmarks"].append(existing)
+        else:
+            nick = existing.get("nickname")
+            if existing.get("user") != bm.get("user") or existing.get("host") != bm.get("host"):
+                forget_password(existing)
+            existing.update({k: v for k, v in bm.items() if k != "id"})
+            if not existing.get("nickname"):
+                existing["nickname"] = nick or ""
+        where = set_password(existing, password)
+        save_config(self.cfg)
+        self.bm = existing
+        if where:
+            self.status.showMessage(f"已記住 {existing.get('user')}@{existing['host']} 的帳號密碼（存在{where}）", 6000)
+        return existing
+
+    def _save_from_dialog(self, d, bm=None):
+        new = d.bookmark()
+        target = bm if bm is not None else dict(new)
+        if bm is not None:
+            if (bm.get("user"), bm.get("host"), bm.get("port")) != (new["user"], new["host"], new["port"]):
+                forget_password(bm)
+            bm.update({k: v for k, v in new.items() if k != "id"})
+        else:
+            self.cfg["bookmarks"].append(target)
+        if new["remember"] and d.pw.text():
+            set_password(target, d.pw.text())
+        elif not new["remember"]:
+            forget_password(target)
+        save_config(self.cfg)
+        self._show_bookmarks()
+
     def new_bookmark(self):
         d = ConnectDialog(self, title="新增書籤")
-        d.add_bm.setChecked(True)
-        d.add_bm.hide()
+        d.remember.setChecked(True)
         d.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).setText("儲存")
         if d.exec():
-            bm = d.bookmark()
-            if bm["save_pw"]:
-                keychain_set(bm, d.pw.text())
-            self.cfg["bookmarks"].append(bm)
-            save_config(self.cfg)
-            self._show_bookmarks()
+            self._save_from_dialog(d)
 
     def edit_bookmark(self):
         it = self.bm_list.currentItem()
         bm = it and self._find_bm(it.data(Qt.UserRole))
         if not bm:
             return
-        d = ConnectDialog(self, dict(bm, password=keychain_get(bm)), title="編輯書籤")
-        d.add_bm.hide()
+        d = ConnectDialog(self, dict(bm, password=get_password(bm), remember=bm.get("has_pw", True)),
+                          title="編輯書籤")
         d.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).setText("儲存")
         if d.exec():
-            new = d.bookmark()
-            if new["save_pw"]:
-                keychain_set(new, d.pw.text())
-            bm.clear()
-            bm.update(new)
-            save_config(self.cfg)
-            self._show_bookmarks()
+            self._save_from_dialog(d, bm)
 
     def delete_bookmark(self):
         it = self.bm_list.currentItem()
         bm = it and self._find_bm(it.data(Qt.UserRole))
-        if bm and QMessageBox.question(self, APP_NAME, f"刪除書籤「{bm.get('nickname') or bm['host']}」？") == QMessageBox.Yes:
+        if bm and QMessageBox.question(self, APP_NAME, f"刪除書籤「{bm.get('nickname') or bm['host']}」？\n（儲存的密碼也會一起刪除）") == QMessageBox.Yes:
+            forget_password(bm)
             self.cfg["bookmarks"].remove(bm)
             save_config(self.cfg)
             self._show_bookmarks()
+
+    def _ask_password(self, bm, message=None):
+        d = ConnectDialog(self, dict(bm, remember=True), title="輸入密碼")
+        if message:
+            d.setWindowTitle(message)
+        d.pw.setFocus()
+        if not d.exec():
+            return None
+        new = d.bookmark()
+        new["id"] = bm["id"]
+        return new, d.pw.text(), new["remember"]
 
     def connect_bookmark(self, bid):
         bm = self._find_bm(bid)
         if not bm:
             return
-        pw = keychain_get(bm) if bm.get("user") else ""
+        pw = get_password(bm) if bm.get("user") else ""
         if bm.get("user") and not pw:
-            d = ConnectDialog(self, bm)
-            d.add_bm.hide()
-            if not d.exec():
+            r = self._ask_password(bm)
+            if not r:
                 return
-            pw = d.pw.text()
-            if d.save_pw.isChecked():
-                keychain_set(bm, pw)
-        self._connect(bm, pw)
+            new, pw, remember = r
+            self._connect(new, pw, remember=remember)
+            return
+        self._connect(bm, pw, remember=False, saved=True)
 
     # ---------- 連線 ----------
     def open_connection(self):
@@ -651,14 +747,9 @@ class MainWindow(QMainWindow):
         if not d.exec():
             return
         bm = d.bookmark()
-        if d.add_bm.isChecked():
-            self.cfg["bookmarks"].append(bm)
-            save_config(self.cfg)
-            if bm["save_pw"]:
-                keychain_set(bm, d.pw.text())
-        self._connect(bm, d.pw.text())
+        self._connect(bm, d.pw.text(), remember=bm["remember"])
 
-    def _connect(self, bm, password):
+    def _connect(self, bm, password, remember=False, saved=False):
         self.disconnect(quiet=True)
         c = FTPClient(bm["host"], bm.get("port", 21), bm.get("user", ""), password,
                       bm.get("tls", False), bm.get("encoding", "utf-8"), bm.get("passive", True))
@@ -681,10 +772,22 @@ class MainWindow(QMainWindow):
             self.history, self.future = [], []
             self.stack.setCurrentIndex(1)
             self._populate(res[0], res[1])
+            if remember:
+                self.remember_login(bm, password)
 
         def err(e):
             self.setWindowTitle(APP_NAME)
             self.status.showMessage("連線失敗")
+            auth = str(e).startswith("530") or "login" in str(e).lower()
+            if auth and bm.get("user"):
+                hint = "（儲存的密碼可能已經變更）" if saved else ""
+                QMessageBox.warning(self, "登入失敗", f"帳號或密碼不正確{hint}，請重新輸入。\n\n伺服器回應：{e}")
+                base = self._find_bm(bm.get("id")) or bm
+                r = self._ask_password(base)
+                if r:
+                    new, pw, rem = r
+                    self._connect(new, pw, remember=rem)
+                return
             QMessageBox.critical(self, "無法連線", f"無法連線到 {bm['host']}：\n{e}")
         self._bg(work, ok, err)
 
