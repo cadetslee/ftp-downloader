@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -49,3 +52,10 @@ jobs:
         with:
           name: FTP-Downloader-mac
           path: FTP-Downloader.dmg
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" FTP-Downloader.dmg --title "FTP 下載器 $TAG" --notes "Mac 版（Intel 與 Apple 晶片皆可用）。下載 FTP-Downloader.dmg，打開後把 App 拖到「應用程式」。"
