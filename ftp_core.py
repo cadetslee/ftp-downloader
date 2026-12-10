@@ -197,3 +197,37 @@ def human_size(n):
         if n < 1024 or unit == "TB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
+
+
+def run_transfer(client, remote_path, is_dir, local_path, size=0, resume=True,
+                 cancel_flag=None, on_progress=None):
+    """下載一個檔案或整個資料夾到 local_path（檔案時為完整檔案路徑，資料夾時為要建立的資料夾路徑）。
+    on_progress(已下載位元組, 總位元組, 目前檔名)。回傳 (成功數, 略過數)。
+    client 必須已連線，且只給這個傳輸使用。"""
+    if is_dir:
+        os.makedirs(local_path, exist_ok=True)
+        jobs = [(rp, os.path.join(local_path, *rel.split("/")), sz)
+                for rp, rel, sz in client.walk_files(remote_path)]
+    else:
+        jobs = [(remote_path, local_path, size)]
+    total = sum(j[2] for j in jobs)
+    base = 0
+    ok = skipped = 0
+    for rp, lp, sz in jobs:
+        if cancel_flag is not None and cancel_flag.is_set():
+            raise Cancelled()
+        name = posixpath.basename(rp)
+
+        def prog(n, base=base, name=name):
+            if on_progress:
+                on_progress(base + n, total, name)
+        r = client.download_file(rp, lp, size=sz or None, resume=resume,
+                                 progress=prog, cancel_flag=cancel_flag)
+        if r == "skipped":
+            skipped += 1
+        else:
+            ok += 1
+        base += sz
+        if on_progress:
+            on_progress(base, total, name)
+    return ok, skipped

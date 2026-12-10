@@ -1,23 +1,43 @@
 #!/usr/bin/env python3
-"""FTP 下載器（Mac 桌面版）— Python 3 + tkinter，免安裝其他套件。"""
+"""FTP 下載器 — 書籤、檔案瀏覽、傳輸視窗，支援拖曳到 Finder／桌面直接下載。"""
 import json
 import os
 import posixpath
-import queue
 import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+import uuid
+
+from PySide6.QtCore import (Qt, QObject, Signal, QSortFilterProxyModel, QTimer, QSize,
+                            QUrl)
+from PySide6.QtGui import (QStandardItemModel, QStandardItem, QAction, QKeySequence,
+                           QDesktopServices)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar, QTreeView, QWidget,
+                               QVBoxLayout, QHBoxLayout, QToolButton, QComboBox, QLineEdit,
+                               QStackedWidget, QListWidget, QListWidgetItem, QDialog,
+                               QFormLayout, QSpinBox, QCheckBox, QDialogButtonBox, QLabel,
+                               QMessageBox, QFileDialog, QMenu, QTableWidget, QHeaderView,
+                               QProgressBar, QAbstractItemView, QStyle, QPushButton,
+                               QSizePolicy)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ftp_core import FTPClient, Cancelled, human_size  # noqa: E402
+from ftp_core import FTPClient, Cancelled, human_size, run_transfer  # noqa: E402
+import mac_drag  # noqa: E402
 
+APP_NAME = "FTP 下載器"
 CONFIG_PATH = os.path.expanduser("~/.ftp_downloader.json")
 ENCODINGS = ["utf-8", "big5", "cp950", "gbk", "latin-1"]
+IS_MAC = sys.platform == "darwin"
+
+ROLE_PATH = Qt.UserRole + 1
+ROLE_ISDIR = Qt.UserRole + 2
+ROLE_SIZE = Qt.UserRole + 3
+ROLE_LOADED = Qt.UserRole + 4
+ROLE_SORT = Qt.UserRole + 5
 
 
+# ---------------------------------------------------------------- 設定與鑰匙圈
 def load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -34,338 +54,952 @@ def save_config(cfg):
         pass
 
 
-class App(tk.Tk):
+def _kc_service(bm):
+    return f"FTP 下載器: {bm.get('host')}:{bm.get('port', 21)}"
+
+
+def keychain_get(bm):
+    if not IS_MAC or not bm.get("user"):
+        return ""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", _kc_service(bm),
+                            "-a", bm["user"], "-w"], capture_output=True, text=True, timeout=10)
+        return r.stdout.rstrip("\n") if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def keychain_set(bm, password):
+    if not IS_MAC or not bm.get("user") or not password:
+        return
+    try:
+        subprocess.run(["security", "add-generic-password", "-U", "-s", _kc_service(bm),
+                        "-a", bm["user"], "-w", password], capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 傳輸
+class Transfer:
+    def __init__(self, name, remote_path, is_dir, local_path, size):
+        self.id = uuid.uuid4().hex
+        self.name = name
+        self.remote_path = remote_path
+        self.is_dir = is_dir
+        self.local_path = local_path
+        self.size = size
+        self.done = 0
+        self.total = size
+        self.current = ""
+        self.status = "等待中"
+        self.speed = 0.0
+        self.state = "queued"  # queued / running / done / failed / cancelled
+        self.cancel = threading.Event()
+        self.started = 0.0
+
+
+class TransferManager(QObject):
+    changed = Signal(str)   # transfer id
+    added = Signal(str)
+    finished = Signal(str)
+
+    def __init__(self, max_parallel=3):
+        super().__init__()
+        self.transfers = {}
+        self.order = []
+        self.sem = threading.Semaphore(max_parallel)
+        self.conn = None  # 目前連線設定（FTPClient，用來 clone）
+
+    def add(self, t, wait=False):
+        self.transfers[t.id] = t
+        self.order.append(t.id)
+        self.added.emit(t.id)
+        if wait:
+            self._run(t)
+        else:
+            threading.Thread(target=self._run, args=(t,), daemon=True).start()
+        return t
+
+    def _run(self, t):
+        client = None
+        with self.sem:
+            if t.cancel.is_set():
+                t.state, t.status = "cancelled", "已取消"
+                self.changed.emit(t.id)
+                self.finished.emit(t.id)
+                return
+            t.state, t.status, t.started = "running", "連線中…", time.time()
+            self.changed.emit(t.id)
+            last = [0.0]
+            try:
+                client = t.conn.clone()
+                client.connect()
+
+                def prog(done, total, name):
+                    t.done, t.total, t.current = done, total, name
+                    now = time.time()
+                    t.speed = done / max(now - t.started, 0.001)
+                    if now - last[0] > 0.15:
+                        last[0] = now
+                        t.status = "下載中"
+                        self.changed.emit(t.id)
+                t.status = "讀取清單…" if t.is_dir else "下載中"
+                self.changed.emit(t.id)
+                ok, skipped = run_transfer(client, t.remote_path, t.is_dir, t.local_path, t.size,
+                                           resume=True, cancel_flag=t.cancel, on_progress=prog)
+                t.state = "done"
+                t.status = "完成" + (f"（略過 {skipped} 個已存在的檔案）" if skipped else "")
+            except Cancelled:
+                t.state, t.status = "cancelled", "已取消（再次下載會續傳）"
+            except Exception as e:  # noqa: BLE001
+                t.state, t.status = "failed", f"失敗：{e}"
+            finally:
+                if client:
+                    client.close()
+        self.changed.emit(t.id)
+        self.finished.emit(t.id)
+        if t.state == "failed":
+            raise RuntimeError(t.status)
+
+    def safe_run(self, t):
+        try:
+            self._run(t)
+        except Exception:
+            pass
+
+    def retry(self, tid):
+        old = self.transfers[tid]
+        t = Transfer(old.name, old.remote_path, old.is_dir, old.local_path, old.size)
+        t.conn = old.conn
+        self.transfers[t.id] = t
+        self.order.append(t.id)
+        self.added.emit(t.id)
+        threading.Thread(target=self.safe_run, args=(t,), daemon=True).start()
+
+
+class TransfersWindow(QWidget):
+    def __init__(self, manager):
+        super().__init__(None, Qt.Window)
+        self.m = manager
+        self.setWindowTitle("傳輸")
+        self.resize(680, 360)
+        lay = QVBoxLayout(self)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["項目", "進度", "狀態"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.Stretch)
+        h.setSectionResizeMode(1, QHeaderView.Fixed)
+        h.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.setColumnWidth(1, 160)
+        self.table.doubleClicked.connect(self.reveal)
+        lay.addWidget(self.table)
+        bar = QHBoxLayout()
+        for text, fn in (("停止", self.stop), ("重新開始", self.restart),
+                         ("在 Finder 中顯示", self.reveal), ("清除已完成", self.clean)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        bar.addStretch()
+        self.summary = QLabel("")
+        bar.addWidget(self.summary)
+        lay.addLayout(bar)
+        self.rows = {}
+        manager.added.connect(self._add)
+        manager.changed.connect(self._update)
+
+    def _add(self, tid):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.rows[tid] = r
+        t = self.m.transfers[tid]
+        from PySide6.QtWidgets import QTableWidgetItem
+        it = QTableWidgetItem(("📁 " if t.is_dir else "📄 ") + t.name)
+        it.setData(Qt.UserRole, tid)
+        it.setToolTip(f"{t.remote_path}\n→ {t.local_path}")
+        self.table.setItem(r, 0, it)
+        pb = QProgressBar()
+        pb.setRange(0, 1000)
+        pb.setTextVisible(True)
+        self.table.setCellWidget(r, 1, pb)
+        self.table.setItem(r, 2, QTableWidgetItem(t.status))
+        self._update(tid)
+        self.show()
+        self.raise_()
+
+    def _update(self, tid):
+        if tid not in self.rows:
+            return
+        t = self.m.transfers[tid]
+        r = self.rows[tid]
+        pb = self.table.cellWidget(r, 1)
+        pct = (t.done / t.total) if t.total else (1.0 if t.state == "done" else 0.0)
+        pb.setValue(int(pct * 1000))
+        pb.setFormat(f"{pct * 100:.0f}%")
+        detail = t.status
+        if t.state == "running":
+            detail = f"{human_size(t.done)} / {human_size(t.total)}　{human_size(t.speed)}/s"
+            if t.is_dir and t.current:
+                detail += f"　{t.current}"
+        self.table.item(r, 2).setText(detail)
+        running = sum(1 for x in self.m.transfers.values() if x.state in ("queued", "running"))
+        self.summary.setText(f"進行中 {running} 個" if running else "全部完成")
+
+    def _selected(self):
+        ids = []
+        for idx in self.table.selectionModel().selectedRows():
+            ids.append(self.table.item(idx.row(), 0).data(Qt.UserRole))
+        return ids
+
+    def stop(self):
+        for tid in self._selected():
+            self.m.transfers[tid].cancel.set()
+
+    def restart(self):
+        for tid in self._selected():
+            if self.m.transfers[tid].state in ("cancelled", "failed", "done"):
+                self.m.retry(tid)
+
+    def reveal(self, *_):
+        for tid in self._selected()[:1]:
+            p = self.m.transfers[tid].local_path
+            if IS_MAC and os.path.exists(p):
+                subprocess.run(["open", "-R", p])
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p)))
+
+    def clean(self):
+        for r in range(self.table.rowCount() - 1, -1, -1):
+            tid = self.table.item(r, 0).data(Qt.UserRole)
+            if self.m.transfers[tid].state == "done":
+                self.table.removeRow(r)
+        self.rows = {self.table.item(r, 0).data(Qt.UserRole): r for r in range(self.table.rowCount())}
+
+
+# ---------------------------------------------------------------- 連線對話框
+class ConnectDialog(QDialog):
+    def __init__(self, parent, bm=None, title="開啟連線"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        bm = bm or {}
+        f = QFormLayout(self)
+        self.proto = QComboBox()
+        self.proto.addItems(["FTP（檔案傳輸協定）", "FTP-SSL（Explicit TLS 加密）"])
+        self.proto.setCurrentIndex(1 if bm.get("tls") else 0)
+        self.proto.currentIndexChanged.connect(lambda _: None)
+        f.addRow("協定", self.proto)
+        self.nick = QLineEdit(bm.get("nickname", ""))
+        self.nick.setPlaceholderText("（選填，顯示在書籤上的名稱）")
+        self.host = QLineEdit(bm.get("host", ""))
+        self.host.setPlaceholderText("ftp.example.com")
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(int(bm.get("port", 21)))
+        hp = QHBoxLayout()
+        hp.addWidget(self.host, 1)
+        hp.addWidget(QLabel("埠"))
+        hp.addWidget(self.port)
+        f.addRow("伺服器", hp)
+        self.user = QLineEdit(bm.get("user", ""))
+        self.anon = QCheckBox("匿名登入")
+        self.anon.setChecked(bool(bm) and not bm.get("user"))
+        self.anon.toggled.connect(self._anon)
+        self.pw = QLineEdit(bm.get("password", ""))
+        self.pw.setEchoMode(QLineEdit.Password)
+        f.addRow("使用者名稱", self.user)
+        f.addRow("密碼", self.pw)
+        f.addRow("", self.anon)
+        self.save_pw = QCheckBox("將密碼存到「鑰匙圈」")
+        self.save_pw.setChecked(bm.get("save_pw", True))
+        self.save_pw.setVisible(IS_MAC)
+        f.addRow("", self.save_pw)
+        self.passive = QCheckBox("被動模式（建議）")
+        self.passive.setChecked(bm.get("passive", True))
+        f.addRow("連線模式", self.passive)
+        self.enc = QComboBox()
+        self.enc.addItems(ENCODINGS)
+        self.enc.setEditable(True)
+        self.enc.setCurrentText(bm.get("encoding", "utf-8"))
+        f.addRow("檔名編碼", self.enc)
+        self.path = QLineEdit(bm.get("path", ""))
+        self.path.setPlaceholderText("（選填，例如 /pub）")
+        f.addRow("起始路徑", self.path)
+        f.addRow("名稱", self.nick)
+        self.add_bm = QCheckBox("加入書籤")
+        self.add_bm.setChecked(not bm)
+        f.addRow("", self.add_bm)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("連線")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+        self._anon(self.anon.isChecked())
+        self.bm_id = bm.get("id")
+
+    def _anon(self, on):
+        self.user.setEnabled(not on)
+        self.pw.setEnabled(not on)
+        if on:
+            self.user.setText("")
+            self.pw.setText("")
+
+    def accept(self):
+        if not self.host.text().strip():
+            QMessageBox.warning(self, APP_NAME, "請輸入伺服器位址")
+            return
+        super().accept()
+
+    def bookmark(self):
+        host = self.host.text().strip()
+        for pre in ("ftp://", "ftps://", "ftpes://"):
+            if host.lower().startswith(pre):
+                host = host[len(pre):]
+        host = host.split("/")[0]
+        return {
+            "id": self.bm_id or uuid.uuid4().hex,
+            "nickname": self.nick.text().strip(),
+            "host": host,
+            "port": self.port.value(),
+            "user": self.user.text().strip(),
+            "tls": self.proto.currentIndex() == 1,
+            "passive": self.passive.isChecked(),
+            "encoding": self.enc.currentText() or "utf-8",
+            "path": self.path.text().strip(),
+            "save_pw": self.save_pw.isChecked(),
+        }
+
+
+# ---------------------------------------------------------------- 檔案瀏覽
+class FileProxy(QSortFilterProxyModel):
+    def lessThan(self, left, right):
+        src = self.sourceModel()
+        l0, r0 = src.index(left.row(), 0, left.parent()), src.index(right.row(), 0, right.parent())
+        ld, rd = bool(l0.data(ROLE_ISDIR)), bool(r0.data(ROLE_ISDIR))
+        asc = self.sortOrder() == Qt.AscendingOrder
+        if ld != rd:
+            return ld if asc else rd  # 資料夾永遠在前
+        lv, rv = left.data(ROLE_SORT), right.data(ROLE_SORT)
+        if lv is None or rv is None:
+            return str(left.data()).lower() < str(right.data()).lower()
+        return lv < rv
+
+
+class BrowserView(QTreeView):
+    drag_requested = Signal(list)
+
+    def startDrag(self, actions):
+        idxs = [i for i in self.selectionModel().selectedRows(0)]
+        if idxs:
+            self.drag_requested.emit(idxs)
+
+
+class Lister(QObject):
+    done = Signal(int, str, object, object)  # request id, path, entries, error
+
+
+# ---------------------------------------------------------------- 主視窗
+class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.title("FTP 下載器")
-        self.geometry("900x620")
-        self.minsize(720, 480)
+        self.setWindowTitle(APP_NAME)
+        self.resize(980, 640)
         self.cfg = load_config()
+        self.cfg.setdefault("bookmarks", [])
         self.client = None
-        self.entries = []
-        self.ui_queue = queue.Queue()
-        self.cancel_flag = threading.Event()
-        self.downloading = False
+        self.bm = None
+        self.lock = threading.Lock()
+        self.req = 0
+        self.pending = {}
+        self.history, self.future = [], []
+        self.cwd = "/"
+        self.tm = TransferManager()
+        self.transfers_win = TransfersWindow(self.tm)
+        self.lister = Lister()
+        self.lister.done.connect(self._listed)
         self._build()
-        self.after(100, self._drain_queue)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._show_bookmarks()
+        self._update_actions()
 
-    # ---------------- 介面 ----------------
+    # ---------- 介面 ----------
     def _build(self):
-        pad = {"padx": 4, "pady": 3}
-        conn = ttk.LabelFrame(self, text="連線設定")
-        conn.pack(fill="x", padx=8, pady=6)
+        st = self.style()
+        tb = QToolBar("工具列")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(28, 28))
+        tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.addToolBar(tb)
+        self.setUnifiedTitleAndToolBarOnMac(True)
 
-        self.v_host = tk.StringVar(value=self.cfg.get("host", ""))
-        self.v_port = tk.StringVar(value=str(self.cfg.get("port", 21)))
-        self.v_user = tk.StringVar(value=self.cfg.get("user", ""))
-        self.v_pass = tk.StringVar()
-        self.v_tls = tk.BooleanVar(value=self.cfg.get("tls", False))
-        self.v_passive = tk.BooleanVar(value=self.cfg.get("passive", True))
-        self.v_enc = tk.StringVar(value=self.cfg.get("encoding", "utf-8"))
+        def act(text, icon, fn, shortcut=None, tip=None):
+            a = QAction(st.standardIcon(icon), text, self)
+            a.triggered.connect(fn)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            a.setToolTip(tip or text)
+            tb.addAction(a)
+            return a
+        self.a_open = act("開啟連線", QStyle.SP_DriveNetIcon, self.open_connection, "Ctrl+O")
+        self.a_bm = act("書籤", QStyle.SP_DirHomeIcon, self.toggle_bookmarks, "Ctrl+B", "顯示／隱藏書籤")
+        tb.addSeparator()
+        self.a_refresh = act("重新整理", QStyle.SP_BrowserReload, self.refresh, "Ctrl+R")
+        self.a_download = act("下載", QStyle.SP_ArrowDown, self.download_selected, "Ctrl+D",
+                              "下載到預設資料夾（也可以直接拖到桌面或 Finder）")
+        self.a_download_to = act("下載到…", QStyle.SP_DialogSaveButton, self.download_to)
+        self.a_info = act("資訊", QStyle.SP_FileDialogInfoView, self.show_info, "Ctrl+I")
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        self.a_transfers = act("傳輸", QStyle.SP_FileDialogDetailedView, self.show_transfers, "Ctrl+T")
+        self.a_disconnect = act("中斷連線", QStyle.SP_DialogCloseButton, self.disconnect)
 
-        ttk.Label(conn, text="主機").grid(row=0, column=0, **pad, sticky="e")
-        ttk.Entry(conn, textvariable=self.v_host, width=26).grid(row=0, column=1, **pad)
-        ttk.Label(conn, text="埠").grid(row=0, column=2, **pad, sticky="e")
-        ttk.Entry(conn, textvariable=self.v_port, width=6).grid(row=0, column=3, **pad)
-        ttk.Label(conn, text="帳號").grid(row=0, column=4, **pad, sticky="e")
-        ttk.Entry(conn, textvariable=self.v_user, width=14).grid(row=0, column=5, **pad)
-        ttk.Label(conn, text="密碼").grid(row=0, column=6, **pad, sticky="e")
-        pw = ttk.Entry(conn, textvariable=self.v_pass, width=14, show="•")
-        pw.grid(row=0, column=7, **pad)
-        pw.bind("<Return>", lambda e: self.connect())
+        central = QWidget()
+        v = QVBoxLayout(central)
+        v.setContentsMargins(0, 4, 0, 0)
+        v.setSpacing(4)
+        nav = QHBoxLayout()
+        nav.setContentsMargins(8, 0, 8, 0)
+        self.b_back = self._navbtn(st.standardIcon(QStyle.SP_ArrowBack), "上一頁", self.go_back)
+        self.b_fwd = self._navbtn(st.standardIcon(QStyle.SP_ArrowForward), "下一頁", self.go_forward)
+        self.b_up = self._navbtn(st.standardIcon(QStyle.SP_FileDialogToParent), "上一層", self.go_up)
+        for b in (self.b_back, self.b_fwd, self.b_up):
+            nav.addWidget(b)
+        self.path_box = QComboBox()
+        self.path_box.setEditable(True)
+        self.path_box.setInsertPolicy(QComboBox.NoInsert)
+        self.path_box.activated.connect(lambda i: self.change_dir(self.path_box.itemText(i)))
+        self.path_box.lineEdit().returnPressed.connect(lambda: self.change_dir(self.path_box.currentText()))
+        nav.addWidget(self.path_box, 1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("🔍 搜尋")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(200)
+        self.search.textChanged.connect(self._filter)
+        nav.addWidget(self.search)
+        v.addLayout(nav)
 
-        ttk.Checkbutton(conn, text="FTPS 加密 (TLS)", variable=self.v_tls).grid(row=1, column=1, **pad, sticky="w")
-        ttk.Checkbutton(conn, text="被動模式", variable=self.v_passive).grid(row=1, column=2, columnspan=2, **pad, sticky="w")
-        ttk.Label(conn, text="檔名編碼").grid(row=1, column=4, **pad, sticky="e")
-        ttk.Combobox(conn, textvariable=self.v_enc, values=ENCODINGS, width=10).grid(row=1, column=5, **pad, sticky="w")
-        self.btn_connect = ttk.Button(conn, text="連線", command=self.connect)
-        self.btn_connect.grid(row=1, column=6, **pad)
-        self.btn_disconnect = ttk.Button(conn, text="中斷", command=self.disconnect, state="disabled")
-        self.btn_disconnect.grid(row=1, column=7, **pad)
-        ttk.Label(conn, text="（帳號留空 = 匿名登入）", foreground="gray").grid(row=2, column=1, columnspan=4, sticky="w", padx=4)
+        self.stack = QStackedWidget()
+        # 書籤頁
+        self.bm_list = QListWidget()
+        self.bm_list.setIconSize(QSize(40, 40))
+        self.bm_list.setSpacing(2)
+        self.bm_list.itemDoubleClicked.connect(lambda it: self.connect_bookmark(it.data(Qt.UserRole)))
+        self.bm_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.bm_list.customContextMenuRequested.connect(self._bm_menu)
+        bm_page = QWidget()
+        bl = QVBoxLayout(bm_page)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.bm_list)
+        bb = QHBoxLayout()
+        bb.setContentsMargins(8, 0, 8, 4)
+        for text, fn in (("＋", self.new_bookmark), ("－", self.delete_bookmark), ("編輯", self.edit_bookmark)):
+            b = QPushButton(text)
+            b.setFixedWidth(60 if len(text) > 1 else 32)
+            b.clicked.connect(fn)
+            bb.addWidget(b)
+        bb.addStretch()
+        bl.addLayout(bb)
+        self.stack.addWidget(bm_page)
+        # 檔案頁
+        self.model = QStandardItemModel(0, 3)
+        self.model.setHorizontalHeaderLabels(["檔名", "大小", "修改日期"])
+        self.proxy = FileProxy()
+        self.proxy.setSourceModel(self.model)
+        self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
+        self.proxy.setRecursiveFilteringEnabled(True)
+        self.tree = BrowserView()
+        self.tree.setModel(self.proxy)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setDragEnabled(True)
+        self.tree.setDragDropMode(QAbstractItemView.DragOnly)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tree.setColumnWidth(0, 520)
+        self.tree.setColumnWidth(1, 110)
+        self.tree.header().setStretchLastSection(True)
+        self.tree.expanded.connect(self._expand)
+        self.tree.doubleClicked.connect(self._double)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._file_menu)
+        self.tree.drag_requested.connect(self._drag)
+        self.tree.selectionModel().selectionChanged.connect(lambda *_: self._update_status())
+        self.stack.addWidget(self.tree)
+        v.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
+        self.status = self.statusBar()
+        self.lock_label = QLabel("")
+        self.status.addPermanentWidget(self.lock_label)
 
-        # 路徑列
-        nav = ttk.Frame(self)
-        nav.pack(fill="x", padx=8)
-        ttk.Button(nav, text="⬆ 上一層", command=self.go_up).pack(side="left")
-        ttk.Button(nav, text="↻ 重新整理", command=self.refresh).pack(side="left", padx=4)
-        ttk.Label(nav, text="遠端路徑：").pack(side="left", padx=(10, 0))
-        self.v_path = tk.StringVar(value="/")
-        pe = ttk.Entry(nav, textvariable=self.v_path)
-        pe.pack(side="left", fill="x", expand=True)
-        pe.bind("<Return>", lambda e: self.change_dir(self.v_path.get()))
+    def _navbtn(self, icon, tip, fn):
+        b = QToolButton()
+        b.setIcon(icon)
+        b.setToolTip(tip)
+        b.setAutoRaise(True)
+        b.clicked.connect(fn)
+        return b
 
-        # 檔案列表
-        lf = ttk.Frame(self)
-        lf.pack(fill="both", expand=True, padx=8, pady=6)
-        cols = ("size", "modified")
-        self.tree = ttk.Treeview(lf, columns=cols, selectmode="extended")
-        self.tree.heading("#0", text="名稱")
-        self.tree.heading("size", text="大小")
-        self.tree.heading("modified", text="修改時間")
-        self.tree.column("#0", width=480)
-        self.tree.column("size", width=110, anchor="e")
-        self.tree.column("modified", width=160)
-        sb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.tree.bind("<Double-1>", self._on_double)
-        self.tree.bind("<Return>", self._on_double)
+    def _update_actions(self):
+        on = self.client is not None
+        for a in (self.a_refresh, self.a_download, self.a_download_to, self.a_info, self.a_disconnect):
+            a.setEnabled(on)
+        self.b_up.setEnabled(on and self.cwd != "/")
+        self.b_back.setEnabled(on and bool(self.history))
+        self.b_fwd.setEnabled(on and bool(self.future))
+        self.path_box.setEnabled(on)
+        self.search.setEnabled(on)
 
-        # 下載區
-        dl = ttk.LabelFrame(self, text="下載")
-        dl.pack(fill="x", padx=8, pady=(0, 6))
-        self.v_dest = tk.StringVar(value=self.cfg.get("dest", os.path.expanduser("~/Downloads")))
-        ttk.Label(dl, text="存到").grid(row=0, column=0, **pad)
-        ttk.Entry(dl, textvariable=self.v_dest, width=60).grid(row=0, column=1, **pad, sticky="we")
-        ttk.Button(dl, text="選擇資料夾…", command=self.pick_dest).grid(row=0, column=2, **pad)
-        self.v_resume = tk.BooleanVar(value=True)
-        ttk.Checkbutton(dl, text="續傳（已下載一半的檔案接著下載）", variable=self.v_resume).grid(row=1, column=1, sticky="w", **pad)
-        self.btn_download = ttk.Button(dl, text="⬇ 下載選取項目", command=self.download_selected, state="disabled")
-        self.btn_download.grid(row=1, column=2, **pad)
-        self.btn_cancel = ttk.Button(dl, text="取消", command=self.cancel_download, state="disabled")
-        self.btn_cancel.grid(row=1, column=3, **pad)
-        dl.columnconfigure(1, weight=1)
+    # ---------- 書籤 ----------
+    def _show_bookmarks(self):
+        self.bm_list.clear()
+        icon = self.style().standardIcon(QStyle.SP_DriveNetIcon)
+        for bm in self.cfg["bookmarks"]:
+            title = bm.get("nickname") or bm["host"]
+            proto = "FTP-SSL" if bm.get("tls") else "FTP"
+            sub = f"{proto}://{bm.get('user') or '匿名'}@{bm['host']}:{bm.get('port', 21)}{bm.get('path', '')}"
+            it = QListWidgetItem(icon, f"{title}\n{sub}")
+            it.setData(Qt.UserRole, bm["id"])
+            it.setSizeHint(QSize(0, 52))
+            self.bm_list.addItem(it)
+        if not self.cfg["bookmarks"]:
+            it = QListWidgetItem("還沒有書籤。按左上角「開啟連線」或下方「＋」新增。")
+            it.setFlags(Qt.NoItemFlags)
+            self.bm_list.addItem(it)
+        self.stack.setCurrentIndex(0)
+        self.status.showMessage(f"{len(self.cfg['bookmarks'])} 個書籤")
 
-        self.v_file_label = tk.StringVar(value="")
-        ttk.Label(dl, textvariable=self.v_file_label).grid(row=2, column=0, columnspan=4, sticky="w", **pad)
-        self.pb_file = ttk.Progressbar(dl, maximum=100)
-        self.pb_file.grid(row=3, column=0, columnspan=4, sticky="we", **pad)
-        self.v_total_label = tk.StringVar(value="")
-        ttk.Label(dl, textvariable=self.v_total_label).grid(row=4, column=0, columnspan=4, sticky="w", **pad)
-        self.pb_total = ttk.Progressbar(dl, maximum=100)
-        self.pb_total.grid(row=5, column=0, columnspan=4, sticky="we", **pad)
+    def toggle_bookmarks(self):
+        if self.stack.currentIndex() == 0 and self.client:
+            self.stack.setCurrentIndex(1)
+            self._update_status()
+        else:
+            self._show_bookmarks()
 
-        self.v_status = tk.StringVar(value="尚未連線")
-        ttk.Label(self, textvariable=self.v_status, relief="sunken", anchor="w").pack(fill="x", side="bottom")
+    def _find_bm(self, bid):
+        return next((b for b in self.cfg["bookmarks"] if b["id"] == bid), None)
 
-    # ---------------- 背景工作 ----------------
-    def _bg(self, fn, on_ok=None, on_err=None):
-        def run():
-            try:
-                res = fn()
-                self.ui_queue.put(lambda: on_ok and on_ok(res))
-            except Exception as e:  # noqa: BLE001
-                err = e
-                self.ui_queue.put(lambda: (on_err or self._show_error)(err))
-        threading.Thread(target=run, daemon=True).start()
-
-    def _drain_queue(self):
-        try:
-            while True:
-                self.ui_queue.get_nowait()()
-        except queue.Empty:
-            pass
-        self.after(80, self._drain_queue)
-
-    def _show_error(self, e):
-        self.v_status.set(f"錯誤：{e}")
-        messagebox.showerror("錯誤", str(e))
-
-    # ---------------- 連線 ----------------
-    def connect(self):
-        host = self.v_host.get().strip()
-        if not host:
-            messagebox.showwarning("提示", "請輸入主機位址")
+    def _bm_menu(self, pos):
+        it = self.bm_list.itemAt(pos)
+        if not it or not it.data(Qt.UserRole):
             return
-        if host.lower().startswith("ftp://"):
-            host = host[6:].strip("/")
-            self.v_host.set(host)
-        self.disconnect(silent=True)
-        self.client = FTPClient(host, self.v_port.get(), self.v_user.get().strip(), self.v_pass.get(),
-                                self.v_tls.get(), self.v_enc.get() or "utf-8", self.v_passive.get())
-        self.v_status.set(f"連線到 {host} 中…")
-        self.btn_connect.config(state="disabled")
+        m = QMenu(self)
+        m.addAction("連線", lambda: self.connect_bookmark(it.data(Qt.UserRole)))
+        m.addAction("編輯書籤…", self.edit_bookmark)
+        m.addAction("刪除書籤", self.delete_bookmark)
+        m.exec(self.bm_list.viewport().mapToGlobal(pos))
 
-        def ok(welcome):
-            self.btn_connect.config(state="normal")
-            self.btn_disconnect.config(state="normal")
-            self.btn_download.config(state="normal")
-            self.v_status.set(f"已連線：{host}")
-            self.cfg.update(host=host, port=self.v_port.get(), user=self.v_user.get().strip(),
-                            tls=self.v_tls.get(), passive=self.v_passive.get(), encoding=self.v_enc.get())
+    def new_bookmark(self):
+        d = ConnectDialog(self, title="新增書籤")
+        d.add_bm.setChecked(True)
+        d.add_bm.hide()
+        d.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).setText("儲存")
+        if d.exec():
+            bm = d.bookmark()
+            if bm["save_pw"]:
+                keychain_set(bm, d.pw.text())
+            self.cfg["bookmarks"].append(bm)
             save_config(self.cfg)
-            self.refresh()
+            self._show_bookmarks()
+
+    def edit_bookmark(self):
+        it = self.bm_list.currentItem()
+        bm = it and self._find_bm(it.data(Qt.UserRole))
+        if not bm:
+            return
+        d = ConnectDialog(self, dict(bm, password=keychain_get(bm)), title="編輯書籤")
+        d.add_bm.hide()
+        d.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).setText("儲存")
+        if d.exec():
+            new = d.bookmark()
+            if new["save_pw"]:
+                keychain_set(new, d.pw.text())
+            bm.clear()
+            bm.update(new)
+            save_config(self.cfg)
+            self._show_bookmarks()
+
+    def delete_bookmark(self):
+        it = self.bm_list.currentItem()
+        bm = it and self._find_bm(it.data(Qt.UserRole))
+        if bm and QMessageBox.question(self, APP_NAME, f"刪除書籤「{bm.get('nickname') or bm['host']}」？") == QMessageBox.Yes:
+            self.cfg["bookmarks"].remove(bm)
+            save_config(self.cfg)
+            self._show_bookmarks()
+
+    def connect_bookmark(self, bid):
+        bm = self._find_bm(bid)
+        if not bm:
+            return
+        pw = keychain_get(bm) if bm.get("user") else ""
+        if bm.get("user") and not pw:
+            d = ConnectDialog(self, bm)
+            d.add_bm.hide()
+            if not d.exec():
+                return
+            pw = d.pw.text()
+            if d.save_pw.isChecked():
+                keychain_set(bm, pw)
+        self._connect(bm, pw)
+
+    # ---------- 連線 ----------
+    def open_connection(self):
+        d = ConnectDialog(self)
+        if not d.exec():
+            return
+        bm = d.bookmark()
+        if d.add_bm.isChecked():
+            self.cfg["bookmarks"].append(bm)
+            save_config(self.cfg)
+            if bm["save_pw"]:
+                keychain_set(bm, d.pw.text())
+        self._connect(bm, d.pw.text())
+
+    def _connect(self, bm, password):
+        self.disconnect(quiet=True)
+        c = FTPClient(bm["host"], bm.get("port", 21), bm.get("user", ""), password,
+                      bm.get("tls", False), bm.get("encoding", "utf-8"), bm.get("passive", True))
+        self.status.showMessage(f"正在連線到 {bm['host']}…")
+        self.setWindowTitle(f"{bm.get('nickname') or bm['host']} — {APP_NAME}")
+        start = bm.get("path") or None
+
+        def work():
+            with self.lock:
+                c.connect()
+                if start:
+                    c.cwd(start)
+                p = c.pwd()
+                return p, c.listdir(p)
+
+        def ok(res):
+            self.client, self.bm = c, bm
+            self.tm.conn = c
+            self.lock_label.setText("🔒 已加密 (TLS)" if bm.get("tls") else "未加密")
+            self.history, self.future = [], []
+            self.stack.setCurrentIndex(1)
+            self._populate(res[0], res[1])
 
         def err(e):
-            self.btn_connect.config(state="normal")
-            self.client = None
-            self._show_error(f"無法連線：{e}")
-        self._bg(self.client.connect, ok, err)
+            self.setWindowTitle(APP_NAME)
+            self.status.showMessage("連線失敗")
+            QMessageBox.critical(self, "無法連線", f"無法連線到 {bm['host']}：\n{e}")
+        self._bg(work, ok, err)
 
-    def disconnect(self, silent=False):
+    def disconnect(self, quiet=False):
         if self.client:
             c = self.client
-            self.client = None
-            threading.Thread(target=c.close, daemon=True).start()
-        self.tree.delete(*self.tree.get_children())
-        self.btn_disconnect.config(state="disabled")
-        self.btn_download.config(state="disabled")
-        if not silent:
-            self.v_status.set("已中斷連線")
+            threading.Thread(target=lambda: self._close(c), daemon=True).start()
+        self.client = None
+        self.model.removeRows(0, self.model.rowCount())
+        self.lock_label.setText("")
+        self.setWindowTitle(APP_NAME)
+        self._update_actions()
+        if not quiet:
+            self._show_bookmarks()
 
-    # ---------------- 瀏覽 ----------------
-    def change_dir(self, path):
-        if not self.client:
+    def _close(self, c):
+        with self.lock:
+            c.close()
+
+    # ---------- 背景工作 ----------
+    def _bg(self, fn, ok, err=None):
+        self.req += 1
+        rid = self.req
+        self.pending[rid] = (ok, err)
+
+        def run():
+            try:
+                self.lister.done.emit(rid, "", fn(), None)
+            except Exception as e:  # noqa: BLE001
+                self.lister.done.emit(rid, "", None, e)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _listed(self, rid, _path, res, error):
+        ok, err = self.pending.pop(rid, (None, None))
+        if error is not None:
+            if err:
+                err(error)
+            else:
+                self.status.showMessage(f"錯誤：{error}")
+                QMessageBox.warning(self, APP_NAME, str(error))
+        elif ok:
+            ok(res)
+
+    # ---------- 瀏覽 ----------
+    def _make_row(self, parent_path, e):
+        path = posixpath.join(parent_path, e.name)
+        icon = self.style().standardIcon(QStyle.SP_DirIcon if e.is_dir else QStyle.SP_FileIcon)
+        name = QStandardItem(icon, e.name)
+        name.setData(path, ROLE_PATH)
+        name.setData(e.is_dir, ROLE_ISDIR)
+        name.setData(e.size, ROLE_SIZE)
+        name.setData(e.name.lower(), ROLE_SORT)
+        size = QStandardItem("--" if e.is_dir else human_size(e.size))
+        size.setData(-1 if e.is_dir else e.size, ROLE_SORT)
+        size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        mod = QStandardItem(e.modified)
+        mod.setData(e.modified, ROLE_SORT)
+        if e.is_dir:
+            name.setData(False, ROLE_LOADED)
+            name.appendRow([QStandardItem("載入中…"), QStandardItem(""), QStandardItem("")])
+        return [name, size, mod]
+
+    def _populate(self, path, entries):
+        self.cwd = path
+        self.model.removeRows(0, self.model.rowCount())
+        for e in entries:
+            self.model.appendRow(self._make_row(path, e))
+        self.path_box.blockSignals(True)
+        self.path_box.clear()
+        parts = [p for p in path.split("/") if p]
+        crumbs = ["/" + "/".join(parts[:i]) for i in range(len(parts), -1, -1)]
+        self.path_box.addItems(crumbs)
+        self.path_box.setCurrentIndex(0)
+        self.path_box.blockSignals(False)
+        self.search.clear()
+        self._update_actions()
+        self._update_status()
+
+    def _update_status(self):
+        if self.stack.currentIndex() != 1:
+            return
+        n = self.model.rowCount()
+        sel = self.tree.selectionModel().selectedRows(0)
+        msg = f"{n} 個項目"
+        if sel:
+            total = sum((i.data(ROLE_SIZE) or 0) for i in sel if not i.data(ROLE_ISDIR))
+            msg += f"　已選取 {len(sel)} 個（{human_size(total)}）"
+        if mac_drag.AVAILABLE:
+            msg += "　·　拖到桌面或 Finder 資料夾即可下載"
+        self.status.showMessage(msg)
+
+    def change_dir(self, path, record=True):
+        if not self.client or not path:
             return
         c = self.client
+        prev = self.cwd
 
         def work():
-            p = c.cwd(path)
-            return p, c.listdir(p)
-        self.v_status.set(f"讀取 {path} …")
-        self._bg(work, self._show_listing)
+            with self.lock:
+                p = c.cwd(path)
+                return p, c.listdir(p)
+
+        def ok(res):
+            if record and res[0] != prev:
+                self.history.append(prev)
+                self.future.clear()
+            self._populate(*res)
+        self.status.showMessage(f"讀取 {path}…")
+        self._bg(work, ok)
 
     def refresh(self):
-        if not self.client:
+        self.change_dir(self.cwd, record=False)
+
+    def go_up(self):
+        if self.cwd != "/":
+            self.change_dir(posixpath.dirname(self.cwd.rstrip("/")) or "/")
+
+    def go_back(self):
+        if self.history:
+            self.future.append(self.cwd)
+            self.change_dir(self.history.pop(), record=False)
+
+    def go_forward(self):
+        if self.future:
+            self.history.append(self.cwd)
+            self.change_dir(self.future.pop(), record=False)
+
+    def _src(self, proxy_index):
+        return self.model.itemFromIndex(self.proxy.mapToSource(proxy_index.siblingAtColumn(0)))
+
+    def _expand(self, pidx):
+        item = self._src(pidx)
+        if item is None or item.data(ROLE_LOADED) is not False:
             return
+        item.setData(True, ROLE_LOADED)
+        path = item.data(ROLE_PATH)
         c = self.client
 
         def work():
-            p = c.pwd()
-            return p, c.listdir(p)
-        self._bg(work, self._show_listing)
+            with self.lock:
+                return c.listdir(path)
 
-    def go_up(self):
-        cur = self.v_path.get() or "/"
-        self.change_dir(posixpath.dirname(cur.rstrip("/")) or "/")
+        def ok(entries):
+            try:
+                item.rowCount()
+            except RuntimeError:  # 項目已被移除（例如換了資料夾）
+                return
+            item.removeRows(0, item.rowCount())
+            for e in entries:
+                item.appendRow(self._make_row(path, e))
+            if not entries:
+                ph = QStandardItem("（空資料夾）")
+                ph.setEnabled(False)
+                item.appendRow([ph, QStandardItem(""), QStandardItem("")])
 
-    def _show_listing(self, res):
-        path, entries = res
-        self.v_path.set(path)
-        self.entries = entries
-        self.tree.delete(*self.tree.get_children())
-        for i, e in enumerate(entries):
-            icon = "📁 " if e.is_dir else "📄 "
-            self.tree.insert("", "end", iid=str(i), text=icon + e.name,
-                             values=("" if e.is_dir else human_size(e.size), e.modified))
-        self.v_status.set(f"{path}　共 {len(entries)} 個項目")
+        def err(e):
+            item.setData(False, ROLE_LOADED)
+            self.status.showMessage(f"無法開啟 {path}：{e}")
+        self._bg(work, ok, err)
 
-    def _on_double(self, _evt):
-        sel = self.tree.selection()
-        if not sel:
+    def _double(self, pidx):
+        item = self._src(pidx)
+        if item is None or item.data(ROLE_PATH) is None:
             return
-        e = self.entries[int(sel[0])]
-        if e.is_dir:
-            self.change_dir(posixpath.join(self.v_path.get(), e.name))
+        if item.data(ROLE_ISDIR):
+            self.change_dir(item.data(ROLE_PATH))
         else:
             self.download_selected()
 
-    # ---------------- 下載 ----------------
-    def pick_dest(self):
-        d = filedialog.askdirectory(initialdir=self.v_dest.get() or os.path.expanduser("~"))
-        if d:
-            self.v_dest.set(d)
+    def _filter(self, text):
+        self.proxy.setFilterFixedString(text)
+
+    # ---------- 下載 ----------
+    def _selected_items(self):
+        items = []
+        for pidx in self.tree.selectionModel().selectedRows(0):
+            it = self._src(pidx)
+            if it is not None and it.data(ROLE_PATH):
+                items.append(it)
+        # 已選了資料夾時，不重複下載它底下被選取的項目
+        dirs = [i.data(ROLE_PATH) + "/" for i in items if i.data(ROLE_ISDIR)]
+        return [i for i in items if not any(i.data(ROLE_PATH).startswith(d) for d in dirs)]
+
+    def _default_dest(self):
+        return self.cfg.get("dest") or os.path.expanduser("~/Downloads")
+
+    def _queue(self, items, dest_dir):
+        os.makedirs(dest_dir, exist_ok=True)
+        for it in items:
+            name = it.text()
+            t = Transfer(name, it.data(ROLE_PATH), bool(it.data(ROLE_ISDIR)),
+                         os.path.join(dest_dir, name), it.data(ROLE_SIZE) or 0)
+            t.conn = self.client
+            self.tm.transfers[t.id] = t
+            self.tm.order.append(t.id)
+            self.tm.added.emit(t.id)
+            threading.Thread(target=self.tm.safe_run, args=(t,), daemon=True).start()
 
     def download_selected(self):
-        if not self.client or self.downloading:
+        items = self._selected_items()
+        if not items:
+            self.status.showMessage("請先選取要下載的檔案或資料夾")
             return
-        sel = self.tree.selection()
-        if not sel:
-            messagebox.showinfo("提示", "請先在列表中選取要下載的檔案或資料夾（可按住 ⌘ 多選）")
-            return
-        dest = self.v_dest.get().strip() or os.path.expanduser("~/Downloads")
-        os.makedirs(dest, exist_ok=True)
-        self.cfg["dest"] = dest
-        save_config(self.cfg)
-        cwd = self.v_path.get()
-        chosen = [self.entries[int(i)] for i in sel]
-        resume = self.v_resume.get()
-        worker_client = self.client.clone()
-        self.cancel_flag.clear()
-        self._set_downloading(True)
-        threading.Thread(target=self._download_worker,
-                         args=(worker_client, cwd, chosen, dest, resume), daemon=True).start()
+        self._queue(items, self._default_dest())
 
-    def _download_worker(self, c, cwd, chosen, dest, resume):
-        post = self.ui_queue.put
-        ok = skipped = failed = 0
+    def download_to(self):
+        items = self._selected_items()
+        if not items:
+            self.status.showMessage("請先選取要下載的檔案或資料夾")
+            return
+        d = QFileDialog.getExistingDirectory(self, "下載到…", self._default_dest())
+        if d:
+            self.cfg["dest"] = d
+            save_config(self.cfg)
+            self._queue(items, d)
+
+    def _drag(self, _idxs):
+        items = self._selected_items()
+        if not items or not self.client:
+            return
+        if not mac_drag.AVAILABLE:
+            self.status.showMessage("拖曳下載只支援 macOS，請用「下載」或「下載到…」")
+            return
+        entries = [{"name": it.text(), "is_dir": bool(it.data(ROLE_ISDIR)),
+                    "remote_path": it.data(ROLE_PATH), "size": it.data(ROLE_SIZE) or 0} for it in items]
+        conn = self.client
+
+        def download(entry, local_path):
+            # 由 Finder 在背景執行緒呼叫；下載完成才回報給 Finder
+            t = Transfer(entry["name"], entry["remote_path"], entry["is_dir"], local_path, entry["size"])
+            t.conn = conn
+            self.tm.add(t, wait=True)
         try:
-            post(lambda: self.v_status.set("準備下載清單…"))
-            c.connect()
-            jobs = []  # (remote, local, size)
-            for e in chosen:
-                rp = posixpath.join(cwd, e.name)
-                if e.is_dir:
-                    for frp, rel, size in c.walk_files(rp):
-                        jobs.append((frp, os.path.join(dest, e.name, *rel.split("/")), size))
-                else:
-                    jobs.append((rp, os.path.join(dest, e.name), e.size))
-            total = sum(j[2] for j in jobs) or 1
-            base_done = 0
-            t0 = time.time()
-            last_ui = [0.0]
-            for idx, (rp, lp, size) in enumerate(jobs, 1):
-                if self.cancel_flag.is_set():
-                    raise Cancelled()
-                name = posixpath.basename(rp)
+            ok = mac_drag.start_drag(int(self.winId()), entries, download)
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            self.status.showMessage(f"無法開始拖曳：{e}")
+        if not ok:
+            self.status.showMessage("無法開始拖曳，請改用「下載」按鈕")
 
-                def prog(n, size=size, name=name, idx=idx, base=base_done):
-                    now = time.time()
-                    if now - last_ui[0] < 0.1 and n < size:
-                        return
-                    last_ui[0] = now
-                    speed = (base + n) / max(now - t0, 0.001)
-                    fpct = n * 100 / size if size else 0
-                    tpct = (base + n) * 100 / total
-                    post(lambda: self._update_progress(
-                        f"[{idx}/{len(jobs)}] {name}　{human_size(n)} / {human_size(size)}", fpct,
-                        f"總進度 {tpct:.0f}%　{human_size(base + n)} / {human_size(total)}　速度 {human_size(speed)}/s",
-                        tpct))
-                try:
-                    r = c.download_file(rp, lp, size=size or None, resume=resume,
-                                        progress=prog, cancel_flag=self.cancel_flag)
-                    if r == "skipped":
-                        skipped += 1
-                    else:
-                        ok += 1
-                except Cancelled:
-                    raise
-                except Exception as ex:  # noqa: BLE001
-                    failed += 1
-                    msg = f"下載失敗：{name}（{ex}）"
-                    post(lambda m=msg: self.v_status.set(m))
-                base_done += size
-            summary = f"完成！成功 {ok} 個，已存在略過 {skipped} 個，失敗 {failed} 個。存放於：{dest}"
-            post(lambda: self._finish(summary, dest, done=True))
-        except Cancelled:
-            post(lambda: self._finish("已取消下載（再次下載會從中斷處續傳）", dest))
-        except Exception as ex:  # noqa: BLE001
-            post(lambda e=ex: self._finish(f"下載錯誤：{e}", dest))
-        finally:
-            c.close()
+    def show_transfers(self):
+        self.transfers_win.show()
+        self.transfers_win.raise_()
+        self.transfers_win.activateWindow()
 
-    def _update_progress(self, flabel, fpct, tlabel, tpct):
-        self.v_file_label.set(flabel)
-        self.pb_file["value"] = fpct
-        self.v_total_label.set(tlabel)
-        self.pb_total["value"] = tpct
+    def show_info(self):
+        items = self._selected_items()
+        if not items:
+            return
+        it = items[0]
+        url = f"{'ftps' if self.bm.get('tls') else 'ftp'}://{self.bm['host']}:{self.bm.get('port', 21)}{it.data(ROLE_PATH)}"
+        idx = it.index()
+        mod = self.model.itemFromIndex(idx.siblingAtColumn(2)).text()
+        QMessageBox.information(self, "資訊",
+                                f"名稱：{it.text()}\n種類：{'資料夾' if it.data(ROLE_ISDIR) else '檔案'}\n"
+                                f"大小：{'--' if it.data(ROLE_ISDIR) else human_size(it.data(ROLE_SIZE))}"
+                                f"（{it.data(ROLE_SIZE) or 0:,} 位元組）\n修改日期：{mod}\n網址：{url}")
 
-    def _finish(self, msg, dest, done=False):
-        self._set_downloading(False)
-        self.v_status.set(msg)
-        if done:
-            self.pb_total["value"] = 100
-            if messagebox.askyesno("下載完成", msg + "\n\n要打開資料夾嗎？"):
-                subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", dest])
+    def _file_menu(self, pos):
+        if not self.client:
+            return
+        m = QMenu(self)
+        items = self._selected_items()
+        if items:
+            m.addAction("下載", self.download_selected)
+            m.addAction("下載到…", self.download_to)
+            if len(items) == 1 and items[0].data(ROLE_ISDIR):
+                m.addAction("進入資料夾", lambda: self.change_dir(items[0].data(ROLE_PATH)))
+            m.addAction("複製網址", self._copy_url)
+            m.addAction("資訊", self.show_info)
+            m.addSeparator()
+        m.addAction("重新整理", self.refresh)
+        m.exec(self.tree.viewport().mapToGlobal(pos))
 
-    def _set_downloading(self, on):
-        self.downloading = on
-        self.btn_download.config(state="disabled" if on else ("normal" if self.client else "disabled"))
-        self.btn_cancel.config(state="normal" if on else "disabled")
+    def _copy_url(self):
+        base = f"{'ftps' if self.bm.get('tls') else 'ftp'}://{self.bm['host']}:{self.bm.get('port', 21)}"
+        QApplication.clipboard().setText("\n".join(base + i.data(ROLE_PATH) for i in self._selected_items()))
 
-    def cancel_download(self):
-        self.cancel_flag.set()
-        self.v_status.set("取消中…")
+    def closeEvent(self, ev):
+        running = [t for t in self.tm.transfers.values() if t.state in ("queued", "running")]
+        if running and QMessageBox.question(self, APP_NAME, f"還有 {len(running)} 個下載進行中，確定要結束嗎？") != QMessageBox.Yes:
+            ev.ignore()
+            return
+        for t in running:
+            t.cancel.set()
+        self.transfers_win.close()
+        ev.accept()
 
-    def _on_close(self):
-        self.cancel_flag.set()
-        if self.client:
-            self.client.close()
-        self.destroy()
+
+def _selftest():
+    """CI 用：確認打包後的 App 能載入 Qt 與 macOS 拖曳元件。"""
+    app = QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    print("Qt OK")
+    if IS_MAC:
+        assert mac_drag.AVAILABLE, mac_drag._ERROR
+        out = mac_drag.selftest(lambda entry, path: open(path, "w").write("ok"))
+        assert open(out).read() == "ok"
+        print("mac_drag OK")
+    QTimer.singleShot(500, app.quit)
+    app.exec()
+    print("SELFTEST PASSED")
+
+
+def main():
+    if os.environ.get("FTPDL_SELFTEST"):
+        _selftest()
+        return
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    main()

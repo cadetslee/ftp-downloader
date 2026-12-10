@@ -23,7 +23,7 @@ jobs:
       - name: Install PyInstaller
         run: |
           $PY -m pip install --upgrade pip
-          $PY -m pip install pyinstaller
+          $PY -m pip install pyinstaller pyside6 pyobjc-framework-Cocoa
           $PY -c "import tkinter; print('Tk', tkinter.TkVersion)"
 
       - name: Build .app (Intel + Apple Silicon)
@@ -31,16 +31,23 @@ jobs:
           $PY -m PyInstaller --noconfirm --windowed --target-arch universal2 \
             --name "FTP Downloader" \
             --osx-bundle-identifier com.cadets.ftpdownloader \
+            --hidden-import AppKit --hidden-import Foundation \
+            --exclude-module tkinter \
             ftp_downloader.py
           /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string FTP 下載器" "dist/FTP Downloader.app/Contents/Info.plist" || true
           codesign --force --deep --sign - "dist/FTP Downloader.app"
           lipo -info "dist/FTP Downloader.app/Contents/MacOS/FTP Downloader"
 
+      - name: Self test (Qt + Finder drag components)
+        run: |
+          FTPDL_SELFTEST=1 "dist/FTP Downloader.app/Contents/MacOS/FTP Downloader" 2>&1 | tee selftest.log
+          grep -q "SELFTEST PASSED" selftest.log
+
       - name: Smoke test (app starts)
         run: |
           "dist/FTP Downloader.app/Contents/MacOS/FTP Downloader" &
           PID=$!
-          sleep 10
+          sleep 15
           if kill -0 $PID 2>/dev/null; then echo "App is running"; kill $PID; else echo "App exited early"; wait $PID; exit 1; fi
 
       - name: Make DMG
@@ -58,4 +65,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v1.0.${{ github.run_number }}"
-          gh release create "$TAG" FTP-Downloader.dmg --title "FTP 下載器 $TAG" --notes "Mac 版（Intel 與 Apple 晶片皆可用）。下載 FTP-Downloader.dmg，打開後把 App 拖到「應用程式」。"
+          gh release create "$TAG" FTP-Downloader.dmg --title "FTP 下載器 $TAG" --notes "Mac 版（Intel 與 Apple 晶片皆可用）。支援書籤、可展開的檔案瀏覽、傳輸視窗，可直接把檔案拖到桌面或 Finder 下載。下載 FTP-Downloader.dmg，打開後把 App 拖到「應用程式」。"
